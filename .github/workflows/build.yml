@@ -1,0 +1,105 @@
+name: Build MT5 APK
+
+# যেকোনো push হলেই অটো বিল্ড শুরু হবে; চাইলে Actions ট্যাব থেকে ম্যানুয়ালিও চালানো যায়
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Find MT5 project (any folder, any zip name)
+        shell: bash
+        run: |
+          # 1) সব zip (ভেতরের zip সহ) আনজিপ করা
+          for round in 1 2 3; do
+            find . -type f -iname '*.zip' -not -path './.git/*' -not -path '*/node_modules/*' -print0 |
+            while IFS= read -r -d '' z; do
+              d="${z}_unzipped"
+              if [ ! -d "$d" ]; then
+                mkdir -p "$d"
+                unzip -oq "$z" -d "$d" || true
+              fi
+            done
+          done
+
+          # 2) প্রজেক্ট খোঁজা: capacitor.config.json এ metatrader লিংক থাকতে হবে, inject ফোল্ডার থাকলে সেটাকে অগ্রাধিকার
+          CFG=""
+          FALLBACK=""
+          while IFS= read -r -d '' f; do
+            if grep -qi "web.metatrader.app" "$f"; then
+              dir="$(dirname "$f")"
+              if [ -f "$dir/inject/mt5-controller.js" ] && [ -f "$dir/inject/MainActivity.java" ]; then CFG="$f"; break; fi
+              [ -z "$FALLBACK" ] && FALLBACK="$f"
+            fi
+          done < <(find . -type f -name 'capacitor.config.json' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/android/*' -print0)
+          [ -z "$CFG" ] && CFG="$FALLBACK"
+          if [ -z "$CFG" ]; then
+            echo "ERROR: MT5 project not found. Upload MT5-Terminal.zip (or the extracted project) to the repository."
+            exit 1
+          fi
+
+          PROJ="$(cd "$(dirname "$CFG")" && pwd)"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "Project folder: $PROJ"
+          ls -la "$PROJ"
+          mkdir -p "$PROJ/www"
+          [ -f "$PROJ/www/index.html" ] || echo '<html><body><script>location.replace("https://web.metatrader.app/terminal/chart");</script></body></html>' > "$PROJ/www/index.html"
+
+          # package.json না থাকলে বানিয়ে নেওয়া
+          if [ ! -f "$PROJ/package.json" ]; then
+            cat > "$PROJ/package.json" <<'JSON'
+          {"name":"mt5-terminal","version":"1.0.0","private":true,"dependencies":{"@capacitor/android":"^6.1.2","@capacitor/cli":"^6.1.2","@capacitor/core":"^6.1.2"}}
+          JSON
+          fi
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          cd "$PROJ"
+          npm install
+          [ -d android ] || npx cap add android
+          npx cap sync android
+
+          # কন্ট্রোলার প্যানেল + ইনফো প্যানেল + আসল টাচ কোড বসানো
+          if [ -f inject/mt5-controller.js ] && [ -f inject/MainActivity.java ]; then
+            MA="$(find android/app/src/main/java -name MainActivity.java | head -n 1)"
+            PKG="$(grep -m1 '^package ' "$MA" | sed 's/^package \(.*\);.*/\1/')"
+            echo "Patching $MA (package $PKG)"
+            mkdir -p android/app/src/main/assets
+            cp inject/mt5-controller.js android/app/src/main/assets/mt5-controller.js
+            sed "s/^package .*;/package $PKG;/" inject/MainActivity.java > "$MA"
+          else
+            echo "WARNING: inject folder not found - building without controller panel"
+          fi
+
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Collect APK
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk-out"
+          APK="$(find "$PROJ/android" -name '*.apk' -path '*debug*' | head -n 1)"
+          [ -n "$APK" ] || { echo "APK not found"; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/apk-out/MT5-Terminal.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MT5-Terminal-APK
+          path: apk-out/MT5-Terminal.apk
+          if-no-files-found: error
